@@ -1,15 +1,21 @@
-from fastapi import FastAPI, Depends, HTTPException, status, BackgroundTasks
+import os
+import uuid
+import logging
+from datetime import datetime
+from fastapi import FastAPI, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 import httpx
 
 from app.database import get_db, init_db
-from app.schemas import (
-    UserRegister, UserResponse, UserLogin, Token, 
-    TokenVerify, TokenVerifyResponse, UserCreateEvent, TokenData
-)
+from app.schemas import UserRegister, UserResponse, UserLogin, Token, TokenVerify, TokenVerifyResponse, TokenData
 from app.crud import UserCRUD, TokenCRUD
 from app.auth import create_access_token, create_refresh_token, verify_token
 from app.dependencies import get_current_active_user
+from app.kafka.producer import event_producer
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Auth Service API Gateway",
@@ -17,33 +23,26 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Service URLs (в реальном проекте использовать service discovery)
-USER_SERVICE_URL = "http://localhost:8001"
-ORDER_SERVICE_URL = "http://localhost:8004"
-REVIEW_SERVICE_URL = "http://localhost:8005"
+# Service URLs
+USER_SERVICE_URL = os.getenv("USER_SERVICE_URL", "http://localhost:8001")
+ORDER_SERVICE_URL = os.getenv("ORDER_SERVICE_URL", "http://localhost:8004")
+REVIEW_SERVICE_URL = os.getenv("REVIEW_SERVICE_URL", "http://localhost:8005")
 
 @app.on_event("startup")
 async def startup_event():
     await init_db()
+    await event_producer.start()
+    logger.info("Auth Service started successfully")
 
-# Background task to notify other services about new user
-async def notify_user_service(user_data: UserCreateEvent):
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.post(
-                f"{USER_SERVICE_URL}/users",
-                json=user_data.dict(),
-                timeout=10.0
-            )
-        except httpx.RequestError:
-            # В реальном проекте добавить retry logic и dead letter queue
-            print(f"Failed to notify user service about user {user_data.user_id}")
+@app.on_event("shutdown")
+async def shutdown_event():
+    await event_producer.stop()
+    logger.info("Auth Service stopped")
 
 # Auth Endpoints
 @app.post("/auth/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def register(
     user: UserRegister,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db)
 ):
     """Регистрация нового пользователя"""
@@ -65,16 +64,20 @@ async def register(
     # Create user
     db_user = await user_crud.create_user(user)
     
-    # Notify user service about new user
-    user_event = UserCreateEvent(
-        user_id=db_user.id,
-        email=db_user.email,
-        phone=db_user.phone,
-        first_name=db_user.first_name,
-        last_name=db_user.last_name,
-        role=db_user.role
-    )
-    background_tasks.add_task(notify_user_service, user_event)
+    # Send user created event to Kafka
+    user_event_data = {
+        "user_id": db_user.id,
+        "email": db_user.email,
+        "phone": db_user.phone,
+        "first_name": db_user.first_name,
+        "last_name": db_user.last_name,
+        "role": db_user.role.value,
+        "is_active": db_user.is_active,
+        "is_verified": db_user.is_verified,
+        "created_at": db_user.created_at.isoformat()
+    }
+    
+    await event_producer.send_user_event("user.created", user_event_data)
     
     return db_user
 
@@ -110,7 +113,8 @@ async def login(
     
     return Token(
         access_token=access_token,
-        refresh_token=refresh_token
+        refresh_token=refresh_token,
+        token_type="bearer"
     )
 
 @app.post("/auth/verify-token", response_model=TokenVerifyResponse)
@@ -178,7 +182,8 @@ async def refresh_token(
     
     return Token(
         access_token=new_access_token,
-        refresh_token=new_refresh_token
+        refresh_token=new_refresh_token,
+        token_type="bearer"
     )
 
 @app.post("/auth/logout")
@@ -191,41 +196,6 @@ async def logout(
     token_crud = TokenCRUD(db)
     await token_crud.revoke_token(refresh_token)
     return {"message": "Successfully logged out"}
-
-# API Gateway Endpoints
-@app.get("/api/users/{user_id}")
-async def get_user_profile(
-    user_id: int,
-    current_user: TokenData = Depends(get_current_active_user),
-):
-    """Получить профиль пользователя (прокси к user-service)"""
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.get(f"{USER_SERVICE_URL}/users/{user_id}")
-            return response.json()
-        except httpx.RequestError:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="User service unavailable"
-            )
-
-@app.get("/api/orders")
-async def get_user_orders(
-    current_user: TokenData = Depends(get_current_active_user),
-):
-    """Получить заказы пользователя (прокси к order-service)"""
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.get(
-                f"{ORDER_SERVICE_URL}/users/{current_user.user_id}/orders",
-                headers={"Authorization": f"Bearer {current_user.access_token}"}
-            )
-            return response.json()
-        except httpx.RequestError:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Order service unavailable"
-            )
 
 # Protected endpoint example
 @app.get("/protected")

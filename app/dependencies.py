@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.auth import verify_token
 from app.crud import UserCRUD
+from app.kafka.producer import event_producer
 from app.schemas import TokenData
 
 security = HTTPBearer()
@@ -63,3 +64,6 @@ def require_role(required_role: str):
             )
         return current_user
     return role_checker
+
+async def get_kafka_producer():
+    return event_producer

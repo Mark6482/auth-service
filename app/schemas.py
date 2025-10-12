@@ -1,50 +1,29 @@
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
+from pydantic import BaseModel, EmailStr
 from datetime import datetime
+from typing import Optional
 from enum import Enum
 
 class UserRole(str, Enum):
     USER = "client"
-    RESTAURANT = "restaurant"
-    COURIER = "courier" 
+    COURIER = "courier"
     ADMIN = "admin"
 
-# Auth Schemas
-class UserBase(BaseModel):
+class UserRegister(BaseModel):
     email: EmailStr
-    phone: str = Field(..., min_length=10, max_length=15)
-    first_name: str = Field(..., min_length=1, max_length=50)
-    last_name: str = Field(..., min_length=1, max_length=50)
-
-class UserCreate(UserBase):
-    password: str = Field(..., min_length=6)
-
-class UserRegister(UserCreate):
-    role: UserRole = UserRole.USER
+    phone: str
+    first_name: str
+    last_name: str
+    password: str
+    role: UserRole  # УБИРАЕМ значение по умолчанию
 
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
 
-class UserResponse(UserBase):
-    id: int
-    role: UserRole
-    is_active: bool
-    is_verified: bool
-    created_at: datetime
-
-    class Config:
-        from_attributes = True
-
 class Token(BaseModel):
     access_token: str
     refresh_token: str
-    token_type: str = "bearer"
-
-class TokenData(BaseModel):
-    user_id: Optional[int] = None
-    email: Optional[str] = None
-    role: Optional[UserRole] = None
+    token_type: str
 
 class TokenVerify(BaseModel):
     token: str
@@ -53,18 +32,23 @@ class TokenVerifyResponse(BaseModel):
     valid: bool
     user_id: Optional[int] = None
     email: Optional[str] = None
-    role: Optional[UserRole] = None
+    role: Optional[str] = None
 
-# Service Communication Schemas
-class UserCreateEvent(BaseModel):
+class TokenData(BaseModel):
     user_id: int
     email: str
+    role: str
+
+class UserResponse(BaseModel):
+    id: int
+    email: EmailStr
     phone: str
     first_name: str
     last_name: str
-    role: UserRole
+    role: UserRole  # Используем enum
+    is_active: bool
+    is_verified: bool
+    created_at: datetime
 
-class HealthCheck(BaseModel):
-    status: str
-    service: str
-    timestamp: datetime
+    class Config:
+        from_attributes = True
