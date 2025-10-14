@@ -38,5 +38,4 @@ class KafkaEventProducer:
         except Exception as e:
             logger.error(f"Failed to send Kafka event: {e}")
 
-# Глобальный экземпляр продюсера
 event_producer = KafkaEventProducer()

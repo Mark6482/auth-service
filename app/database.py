@@ -7,7 +7,7 @@ load_dotenv()
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL", 
-    "postgresql+asyncpg://root:root@localhost:5432/auth_service"
+    "postgresql+asyncpg://camunda:camunda@localhost:5432/auth_service"
 )
 
 engine = create_async_engine(DATABASE_URL, echo=True)
