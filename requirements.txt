@@ -34,3 +34,4 @@ starlette==0.27.0
 typing_extensions==4.15.0
 uvicorn==0.24.0
 aiokafka==0.10.0
+httpx==0.25.2
