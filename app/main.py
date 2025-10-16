@@ -2,15 +2,19 @@ import os
 import uuid
 import logging
 from datetime import datetime
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 import httpx
+import asyncio
+from typing import Optional
 
 from app.database import get_db, init_db
 from app.schemas import UserRegister, UserResponse, UserLogin, Token, TokenVerify, TokenVerifyResponse, TokenData
 from app.crud import UserCRUD, TokenCRUD
 from app.auth import create_access_token, create_refresh_token, verify_token
-from app.dependencies import get_current_active_user
+from app.dependencies import get_current_active_user, require_role
 from app.kafka.producer import event_producer
 
 # Настройка логирования
@@ -18,26 +22,134 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="Auth Service API Gateway",
-    description="Микросервис для аутентификации, авторизации и маршрутизации запросов",
+    title="API Gateway",
+    description="Единая точка входа для всех микросервисов доставки еды",
     version="1.0.0"
 )
 
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # Service URLs
-USER_SERVICE_URL = os.getenv("USER_SERVICE_URL", "http://localhost:8001")
+USER_SERVICE_URL = os.getenv("USER_SERVICE_URL", "http://localhost:8000")
+RESTAURANT_SERVICE_URL = os.getenv("RESTAURANT_SERVICE_URL", "http://localhost:8001")
+CART_SERVICE_URL = os.getenv("CART_SERVICE_URL", "http://localhost:8002")
+DELIVERY_SERVICE_URL = os.getenv("DELIVERY_SERVICE_URL", "http://localhost:8003")
 ORDER_SERVICE_URL = os.getenv("ORDER_SERVICE_URL", "http://localhost:8004")
 REVIEW_SERVICE_URL = os.getenv("REVIEW_SERVICE_URL", "http://localhost:8005")
+
+# HTTP Client для проксирования запросов
+http_client = httpx.AsyncClient(timeout=30.0)
 
 @app.on_event("startup")
 async def startup_event():
     await init_db()
     await event_producer.start()
-    logger.info("Auth Service started successfully")
+    logger.info("API Gateway started successfully")
 
 @app.on_event("shutdown")
 async def shutdown_event():
     await event_producer.stop()
-    logger.info("Auth Service stopped")
+    await http_client.aclose()
+    logger.info("API Gateway stopped")
+
+# Функция для проксирования запросов
+async def proxy_request(
+    request: Request,
+    target_url: str,
+    path: str = "",
+    require_auth: bool = True,
+    allowed_roles: Optional[list] = None
+) -> Response:
+    """Проксирование запросов к микросервисам"""
+    
+    # Проверка аутентификации
+    if require_auth:
+        try:
+            # Извлекаем токен из заголовка Authorization
+            auth_header = request.headers.get("Authorization")
+            if not auth_header or not auth_header.startswith("Bearer "):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid authorization header"}
+                )
+            
+            token = auth_header.split(" ")[1]
+            payload = verify_token(token)
+            if not payload or payload.get("type") != "access":
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid token"}
+                )
+            
+            # Проверка роли, если требуется
+            if allowed_roles and payload.get("role") not in allowed_roles:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Insufficient permissions"}
+                )
+            
+            # Добавляем информацию о пользователе в заголовки
+            headers = dict(request.headers)
+            headers["X-User-Id"] = str(payload.get("user_id"))
+            headers["X-User-Email"] = payload.get("email")
+            headers["X-User-Role"] = payload.get("role")
+            
+        except Exception as e:
+            logger.error(f"Authentication error: {e}")
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Authentication failed"}
+            )
+    else:
+        headers = dict(request.headers)
+    
+    # Удаляем заголовок Authorization для безопасности
+    headers.pop("authorization", None)
+    headers.pop("Authorization", None)
+    
+    # Формируем URL
+    full_url = f"{target_url}{path}"
+    if request.query_params:
+        full_url += f"?{request.query_params}"
+    
+    try:
+        # Получаем тело запроса
+        body = await request.body()
+        
+        # Выполняем запрос к микросервису
+        response = await http_client.request(
+            method=request.method,
+            url=full_url,
+            headers=headers,
+            content=body
+        )
+        
+        # Возвращаем ответ
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            headers=dict(response.headers)
+        )
+        
+    except httpx.RequestError as e:
+        logger.error(f"Request to {full_url} failed: {e}")
+        return JSONResponse(
+            status_code=503,
+            content={"detail": f"Service unavailable: {str(e)}"}
+        )
+    except Exception as e:
+        logger.error(f"Unexpected error during proxy: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error"}
+        )
 
 # Auth Endpoints
 @app.post("/auth/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
@@ -206,6 +318,108 @@ async def protected_route(current_user: TokenData = Depends(get_current_active_u
         "user_id": current_user.user_id,
         "role": current_user.role
     }
+
+# ============================================================================
+# API GATEWAY ROUTES - Проксирование запросов к микросервисам
+# ============================================================================
+
+# User Service Routes
+@app.api_route("/users/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def user_service_proxy(request: Request, path: str):
+    """Проксирование запросов к User Service"""
+    return await proxy_request(request, USER_SERVICE_URL, f"/users/{path}")
+
+@app.api_route("/users/profile/{path:path}", methods=["GET", "PUT"])
+async def user_profile_proxy(request: Request, path: str):
+    """Проксирование запросов к профилю пользователя"""
+    return await proxy_request(request, USER_SERVICE_URL, f"/users/profile/{path}")
+
+@app.api_route("/users/couriers/{path:path}", methods=["GET"])
+async def courier_info_proxy(request: Request, path: str):
+    """Проксирование запросов к информации о курьерах"""
+    return await proxy_request(request, USER_SERVICE_URL, f"/users/couriers/{path}")
+
+# Restaurant Service Routes
+@app.api_route("/restaurants/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def restaurant_service_proxy(request: Request, path: str):
+    """Проксирование запросов к Restaurant Service"""
+    # Для публичных эндпоинтов (GET) не требуем аутентификации
+    require_auth = request.method != "GET"
+    return await proxy_request(request, RESTAURANT_SERVICE_URL, f"/restaurants/{path}", require_auth=require_auth)
+
+# Cart Service Routes
+@app.api_route("/cart/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def cart_service_proxy(request: Request, path: str):
+    """Проксирование запросов к Cart Service"""
+    return await proxy_request(request, CART_SERVICE_URL, f"/cart/{path}")
+
+# Order Service Routes
+@app.api_route("/orders/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def order_service_proxy(request: Request, path: str):
+    """Проксирование запросов к Order Service"""
+    return await proxy_request(request, ORDER_SERVICE_URL, f"/orders/{path}")
+
+# Delivery Service Routes
+@app.api_route("/deliveries/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def delivery_service_proxy(request: Request, path: str):
+    """Проксирование запросов к Delivery Service"""
+    # Для курьеров требуем роль courier
+    if "couriers" in path and request.method in ["PUT", "POST"]:
+        return await proxy_request(request, DELIVERY_SERVICE_URL, f"/deliveries/{path}", allowed_roles=["courier", "admin"])
+    return await proxy_request(request, DELIVERY_SERVICE_URL, f"/deliveries/{path}")
+
+@app.api_route("/couriers/{path:path}", methods=["GET", "PUT", "POST"])
+async def courier_service_proxy(request: Request, path: str):
+    """Проксирование запросов к Courier Service"""
+    # Для обновления статуса курьера требуем роль courier
+    if "status" in path and request.method == "PUT":
+        return await proxy_request(request, DELIVERY_SERVICE_URL, f"/couriers/{path}", allowed_roles=["courier", "admin"])
+    return await proxy_request(request, DELIVERY_SERVICE_URL, f"/couriers/{path}")
+
+# Review Service Routes
+@app.api_route("/reviews/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def review_service_proxy(request: Request, path: str):
+    """Проксирование запросов к Review Service"""
+    # Для публичных эндпоинтов (GET) не требуем аутентификации
+    require_auth = request.method != "GET"
+    return await proxy_request(request, REVIEW_SERVICE_URL, f"/reviews/{path}", require_auth=require_auth)
+
+# Health check endpoint
+@app.get("/health")
+async def health_check():
+    """Проверка здоровья API Gateway"""
+    return {"status": "healthy", "service": "api-gateway"}
+
+# Service status endpoint
+@app.get("/services/status")
+async def services_status():
+    """Проверка статуса всех микросервисов"""
+    services = {
+        "user-service": USER_SERVICE_URL,
+        "restaurant-service": RESTAURANT_SERVICE_URL,
+        "cart-service": CART_SERVICE_URL,
+        "delivery-service": DELIVERY_SERVICE_URL,
+        "order-service": ORDER_SERVICE_URL,
+        "review-service": REVIEW_SERVICE_URL,
+    }
+    
+    status = {}
+    for service_name, service_url in services.items():
+        try:
+            response = await http_client.get(f"{service_url}/health", timeout=5.0)
+            status[service_name] = {
+                "url": service_url,
+                "status": "healthy" if response.status_code == 200 else "unhealthy",
+                "status_code": response.status_code
+            }
+        except Exception as e:
+            status[service_name] = {
+                "url": service_url,
+                "status": "unreachable",
+                "error": str(e)
+            }
+    
+    return {"services": status}
 
 if __name__ == "__main__":
     import uvicorn
