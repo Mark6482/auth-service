@@ -6,8 +6,8 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=postgresql+asyncpg://user:password@db:5432/auth_db
-      - SECRET_KEY=your-secret-key
+      - DATABASE_URL=postgresql+asyncpg://root:root@db:5432/auth_service
+      - SECRET_KEY=your-secret-key-change-in-production
       - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
     depends_on:
       - db
@@ -16,21 +16,21 @@ services:
   db:
     image: postgres:13
     environment:
-      - POSTGRES_DB=auth_db
-      - POSTGRES_USER=user
-      - POSTGRES_PASSWORD=password
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: root
+      POSTGRES_DB: auth_service
     ports:
       - "5432:5432"
 
   kafka:
     image: confluentinc/cp-kafka:latest
     environment:
-      - KAFKA_ZOOKEEPER_CONNECT=zookeeper:2181
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
-    ports:
-      - "9092:9092"
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+    depends_on:
+      - zookeeper
 
   zookeeper:
     image: confluentinc/cp-zookeeper:latest
     environment:
-      - ZOOKEEPER_CLIENT_PORT=2181
+      ZOOKEEPER_CLIENT_PORT: 2181

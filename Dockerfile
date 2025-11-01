@@ -1,10 +1,10 @@
-FROM python:3.9
+FROM python:3.11
 
 WORKDIR /app
 
-COPY requirements/base.txt requirements/base.txt
-RUN pip install -r requirements/base.txt
+COPY requirements/prod.txt .
+RUN pip install --no-cache-dir -r prod.txt
 
-COPY . .
+COPY src/ ./src/
 
 CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
